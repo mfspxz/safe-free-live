@@ -1,0 +1,111 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Safe-Free Delete Ledger Entry",
+  "description": "Schema for a single entry in the hash-chained DELETE_LEDGER.jsonl",
+  "type": "object",
+  "required": [
+    "ts",
+    "seq",
+    "prev_hash",
+    "entry_hash",
+    "actor_uid",
+    "actor_pid",
+    "actor_ppid",
+    "actor_cmd",
+    "action",
+    "path",
+    "hash_before",
+    "hash_after",
+    "reason",
+    "window_id",
+    "spare_list_sha"
+  ],
+  "properties": {
+    "ts": {
+      "type": "string",
+      "format": "date-time",
+      "description": "ISO 8601 timestamp of the event"
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Sequential entry number"
+    },
+    "prev_hash": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$",
+      "description": "SHA-256 hash of the previous entry in the chain"
+    },
+    "entry_hash": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$",
+      "description": "SHA-256 hash of the current entry (excluding this field)"
+    },
+    "actor_uid": {
+      "type": "integer",
+      "description": "User ID of the process performing the action"
+    },
+    "actor_pid": {
+      "type": "integer",
+      "description": "Process ID of the actor"
+    },
+    "actor_ppid": {
+      "type": "integer",
+      "description": "Parent Process ID of the actor"
+    },
+    "actor_cmd": {
+      "type": "string",
+      "description": "The command line used to trigger the action"
+    },
+    "action": {
+      "type": "string",
+      "enum": [
+        "QUARANTINE",
+        "HARD_DELETE",
+        "SPARE_DENY",
+        "SPARE_VERIFY_FAIL",
+        "GAP_DECLARED",
+        "SNAPSHOT",
+        "REBUILD",
+        "RESTORE",
+        "SPARE_LIST_ADD",
+        "SPARE_LIST_REMOVE",
+        "SPARE_LIST_UPGRADE_V2",
+        "CHATTR_PROTECT",
+        "CHATTR_UNPROTECT",
+        "MOUNT_PROTECT",
+        "MOUNT_UNPROTECT"
+      ],
+      "description": "The specific safe-free action performed"
+    },
+    "path": {
+      "type": "string",
+      "description": "The absolute path of the target file or directory"
+    },
+    "hash_before": {
+      "type": "string",
+      "description": "SHA-256 hash of the target before the action (or 'NONE')"
+    },
+    "hash_after": {
+      "type": "string",
+      "description": "SHA-256 hash of the target after the action (or 'NONE')"
+    },
+    "quarantine_id": {
+      "type": "string",
+      "description": "Unique identifier for the quarantine session; required for QUARANTINE and HARD_DELETE"
+    },
+    "reason": {
+      "type": "string",
+      "description": "Justification for the action"
+    },
+    "window_id": {
+      "type": "string",
+      "description": "The ID of the write window associated with this action"
+    },
+    "spare_list_sha": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$",
+      "description": "SHA-256 hash of the SPARE_LIST.json used for verification"
+    }
+  }
+}

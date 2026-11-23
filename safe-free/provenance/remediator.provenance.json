@@ -1,0 +1,10 @@
+{
+  "output_path": "/home/hatch/workspace/vancan-tricycle-150/safe-free/provenance/remediator.provenance.json",
+  "source_commit": "537ed21a12b65fa05eb5c508eab4725f5123bd31",
+  "toolchain": "rustc 1.99.0 (b940084d7 2026-09-28) / cargo 1.99.0 (5f94df478 2026-08-27)",
+  "inputs_hash": "3973e477acf5eeb3e0b73bb5ff36305814ff5a0aefa81a846ac5469abfb8e85b",
+  "output_hash": "326e60c3260b2fe5401f0d8776007768808189ce267cc4fdc5cb12e61154e786",
+  "rebuild_cmd": "CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=~/workspace/organelle/factory/shared-target/remediator-build cargo test",
+  "rebuilt_at": "2026-11-21T01:00:10.299364Z",
+  "builder": "root"
+}

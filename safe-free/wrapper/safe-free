@@ -1,0 +1,800 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# safe-free: Wrapper for the Safe-free 150-task work order.
+# Implements Spec B CLI contract.
+
+# Paths
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+SHARED_TARGET="/home/hatch/workspace/organelle/factory/shared-target"
+QUARANTINE_DIR="/home/hatch/workspace/quarantine"
+LEDGER_FILE="${SHARED_TARGET}/DELETE_LEDGER.jsonl"
+SPARE_LIST_JSON="${SHARED_TARGET}/SPARE_LIST.json"
+SPARE_LIST_SHA="${SPARE_LIST_JSON}.sha256"
+SPARE_LIST_SIG="${SPARE_LIST_JSON}.sig"
+
+# Env override for testing
+LIST_JSON="${SAFE_FREE_SPARE_LIST:-${SPARE_LIST_JSON}}"
+LIST_SHA="${LIST_JSON}.sha256"
+LIST_SIG="${LIST_JSON}.sig"
+
+show_help() {
+    cat <<EOF
+Usage: safe-free [COMMAND] [OPTIONS]
+
+Safe-free CLI Contract (Spec B)
+
+Commands:
+  --quarantine <path>             Move path to ~/workspace/quarantine/ and log to ledger.
+                                  Requires snapshot < 24h old and --confirm
+                                  (dry-run is always printed first).
+                                  HIGH rebuild cost also needs
+                                  --manual-approval <ticket> + YES.
+                                  Options: --reason <text> --window-id <id>
+  --hard-delete --from-quarantine <id>
+                                  Permanently delete item from quarantine.
+                                  Phase 2 only. TTL: 7 days default,
+                                  30 days if HIGH, NEVER if NEVER.
+                                  Options: --reason <text> --window-id <id>
+                                  --approver <name> (default: ${USER:-unknown}).
+                                  Appends a HARD_DELETE ledger entry.
+  --dry-run --list <paths>        Print table: path, size, rebuild_cost_min,
+                                  rebuild_cost_class, rebuild_cmd, spare_check.
+                                  No delete, no mv. Spare verify fail = DENY,
+                                  no table.
+  --verify-spare-list <json> <sha> <sig>  Verify spare list integrity.
+  --append-ledger <action> <path> [reason] Append entry to DELETE_LEDGER.jsonl.
+  --verify-ledger <ledger-file>    Verify hash-chain of the ledger.
+  --record-provenance <out> <commit> <tool> <in-hash> <out-hash> <cmd>
+  --verify-rebuild <provenance-json>  Verify rebuild hashes.
+  --snapshot --window-id <id>     Create root snapshot.
+  --restore <snapshot-path> <root> Restore from snapshot.
+  --backup-ledger                 Backup ledger to ~/workspace/ledger-backup/.
+  --fetch-spare                   Fetch and verify SPARE_LIST.json.
+  --resume-driver                 Run health checks (halt, spare, auditd, ledger).
+  --help                          Print this help message.
+
+Environment:
+  SAFE_FREE_SPARE_LIST            Override path to spare list for testing.
+  SAFE_FREE_FORCE_FAIL=1          Force resume-driver to fail for testing.
+EOF
+}
+
+# Canonicalize a path: realpath -m + fail-closed checks. Prints the
+# resolved path on stdout; DENY + return 1 on empty/unset, `/`, the
+# literal glob `/*`, or a `..` path component. Callers pass path vars
+# with ${VAR:?} so an unset var can never reach this function empty.
+canonicalize_path() {
+    local input_path="${1:?path required}"
+    if [[ -z "$input_path" ]]; then
+        echo "DENY: Path is empty" >&2
+        return 1
+    fi
+    if [[ "$input_path" == "/" ]]; then
+        echo "DENY: Path is /" >&2
+        return 1
+    fi
+    if [[ "$input_path" == '/*' ]]; then
+        echo "DENY: Path is /*" >&2
+        return 1
+    fi
+    if [[ "$input_path" == ".." || "$input_path" == "../"* || "$input_path" == *"/../"* || "$input_path" == *"/.." ]]; then
+        echo "DENY: Path contains .." >&2
+        return 1
+    fi
+    local resolved
+    resolved=$(realpath -m "$input_path")
+    if [[ "$resolved" == "/" ]]; then
+        echo "DENY: Path resolves to /" >&2
+        return 1
+    fi
+    echo "$resolved"
+}
+
+# Spare check: does the canonicalized path overlap a spare-listed entry?
+# Overlap = path == entry, path inside entry, or entry inside path.
+# Prints "PROTECTION|entry_path" on stdout; exit 0 = overlap, 1 = none.
+# The caller decides by protection: NEVER_FREE -> DENY (Step 2);
+# QUARANTINE_ONLY -> falls through to the rebuild-cost gate (Step 3).
+# This is the only reading under which both spec steps are live — all 7
+# current entries are NEVER_FREE, so current behavior is unchanged.
+spare_check() {
+    local target="${1:?path required}"
+    python3 - "$LIST_JSON" "$target" <<'PYEOF'
+import json, sys
+lst, target = sys.argv[1], sys.argv[2]
+try:
+    data = json.load(open(lst))
+except Exception:
+    sys.exit(1)
+for e in data.get("entries", []):
+    ep = e.get("path", "")
+    if not ep:
+        continue
+    if target == ep or target.startswith(ep + "/") or ep.startswith(target + "/"):
+        print("%s|%s" % (e.get("protection", "NEVER_FREE"), ep))
+        sys.exit(0)
+sys.exit(1)
+PYEOF
+}
+
+# Rebuild-cost gate (Step 3). Looks up the entry's rebuild_cost_class
+# from the spare list. NEVER -> DENY. HIGH -> requires a manual-approval
+# ticket + interactive YES. LOW/UNKNOWN -> pass. There is no force flag
+# and one must never be added.
+cost_gate() {
+    local entry_path="${1:?entry required}"
+    local ticket="${2:-}"
+    local cls
+    cls=$(python3 - "$LIST_JSON" "$entry_path" <<'PYEOF'
+import json, sys
+lst, target = sys.argv[1], sys.argv[2]
+try:
+    data = json.load(open(lst))
+except Exception:
+    print("UNKNOWN"); sys.exit(0)
+for e in data.get("entries", []):
+    if e.get("path") == target:
+        print(e.get("rebuild_cost_class", "UNKNOWN")); break
+else:
+    print("UNKNOWN")
+PYEOF
+)
+    if [[ "$cls" == "NEVER" ]]; then
+        echo "DENY: Rebuild cost class NEVER for $entry_path" >&2
+        return 1
+    fi
+    if [[ "$cls" == "HIGH" ]]; then
+        if [[ -z "$ticket" ]]; then
+            echo "DENY: HIGH rebuild cost requires --manual-approval <ticket>" >&2
+            return 1
+        fi
+        local confirmation
+        read -r -p "HIGH rebuild cost for $entry_path (ticket $ticket). type YES to confirm: " confirmation
+        if [[ "$confirmation" != "YES" ]]; then
+            echo "DENY: Confirmation not YES" >&2
+            return 1
+        fi
+    fi
+    return 0
+}
+
+# Verify the spare list. Prints the verifier's ALLOW/DENY. Returns 0/1.
+verify_spare() {
+    if [[ ! -f "${LIST_JSON}" ]]; then
+        echo "DENY: Spare list not found at ${LIST_JSON}"
+        return 1
+    fi
+    if [[ ! -f "${LIST_SHA}" ]]; then
+        echo "DENY: SHA256 file not found at ${LIST_SHA}"
+        return 1
+    fi
+    if [[ ! -f "${LIST_SIG}" ]]; then
+        echo "DENY: Signature file not found at ${LIST_SIG}"
+        return 1
+    fi
+    python3 "${REPO_ROOT}/safe-free/spare/verify_spare_list.py" \
+        "${LIST_JSON}" \
+        "${LIST_SHA}" \
+        "${LIST_SIG}"
+}
+
+# --dry-run --list <paths>: print the table. No delete, no mv.
+# Spare verify fail = DENY + no table. Cost fields come from the spare
+# list JSON for listed paths; unlisted paths show UNKNOWN.
+# Verdict (task 053): after the table, if ANY listed path overlaps a
+# spare entry (the same overlap rule as the --quarantine gate), print
+# DENY and RETURN 1. The --dry-run CLI case turns that into exit 1;
+# the --quarantine case ignores it (its own gates already decided —
+# a QUARANTINE_ONLY path legitimately reaches the table there).
+do_dry_run_list() {
+    if ! verify_spare > /dev/null 2>&1; then
+        echo "DENY: Spare list verification failed."
+        exit 1
+    fi
+
+    printf "%-50s %-10s %-15s %-15s %-30s %-10s\n" "Path" "Size" "Cost_Min" "Cost_Class" "Rebuild_Cmd" "Spare_Check"
+    printf "%-50s %-10s %-15s %-15s %-30s %-10s\n" "--------------------------------------------------" "----------" "---------------" "---------------" "------------------------------" "----------"
+
+    local denied=""
+    for p in "$@"; do
+        local matched
+        matched="$(spare_check "$p" 2>/dev/null)" || true
+        if [[ -n "$matched" ]]; then
+            denied="${denied:+$denied, }$p"
+        fi
+        if [[ ! -e "$p" ]]; then
+            printf "%-50s %-10s %-15s %-15s %-30s %-10s\n" "$p" "NOT_FOUND" "-" "-" "-" "-"
+            continue
+        fi
+        local size
+        size=$(du -sh "$p" | cut -f1)
+        local lookup
+        lookup=$(python3 - "$LIST_JSON" "$p" <<'PYEOF'
+import json, sys
+lst, target = sys.argv[1], sys.argv[2]
+try:
+    data = json.load(open(lst))
+except Exception:
+    print("NO|UNKNOWN|UNKNOWN|UNKNOWN_NEEDS_USER"); sys.exit(0)
+for e in data.get("entries", []):
+    if e.get("path") == target:
+        print("YES|%s|%s|%s" % (e.get("rebuild_cost_min", "UNKNOWN"),
+              e.get("rebuild_cost_class", "UNKNOWN"),
+              e.get("rebuild_cmd", "UNKNOWN_NEEDS_USER")))
+        break
+else:
+    print("NO|UNKNOWN|UNKNOWN|UNKNOWN_NEEDS_USER")
+PYEOF
+)
+        local spare_check cost_min cost_class rebuild_cmd
+        IFS='|' read -r spare_check cost_min cost_class rebuild_cmd <<< "$lookup"
+        printf "%-50s %-10s %-15s %-15s %-30s %-10s\n" "$p" "$size" "$cost_min" "$cost_class" "$rebuild_cmd" "$spare_check"
+    done
+    if [[ -n "$denied" ]]; then
+        echo "DENY: Path(s) overlap spare entries: $denied" >&2
+        return 1
+    fi
+    return 0
+}
+
+# tree_hash: content hash of a path. Files: plain sha256. Directories:
+# sha256 over the sorted list of (sha256, relative-path) pairs, computed
+# with relative paths so the hash is identical before and after a move
+# (absolute paths would differ). Empty dirs hash the empty stream.
+# Symlinks are not followed: the hash covers regular-file content, and
+# the atomic mv preserves the tree structure itself.
+tree_hash() {
+    local p="${1:?path required}"
+    if [[ -f "$p" ]]; then
+        sha256sum "$p" | cut -d' ' -f1
+    else
+        (cd "$p" && find . -type f -print0 | sort -z | xargs -0 sha256sum 2>/dev/null | sha256sum | cut -d' ' -f1)
+    fi
+}
+
+# snapshot_check: fail-closed. A snapshot <24h old must exist that
+# COVERS the given path — its recorded root (from the metadata
+# sidecar snapshot.sh writes, task 100) must be the path itself or
+# an ancestor of it. A snapshot of another root does not count, and
+# a snapshot dir with no sidecar does not count (the old empty
+# fixture dirs from tasks 057/087 would not pass this check).
+# The snapshot itself must still exist. Usage: snapshot_check <path>
+snapshot_check() {
+    local path="${1:?path required}"
+    if [[ ! -d ~/workspace/snapshots ]]; then
+        echo "DENY: Run snapshot.sh first (no snapshots directory)" >&2
+        return 1
+    fi
+    local meta root snap_path
+    local -a fields
+    while IFS= read -r -d '' meta; do
+        mapfile -t fields < <(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(d.get('root','')); print(d.get('snapshot_path',''))" "$meta" 2>/dev/null) || continue
+        root="${fields[0]:-}"; snap_path="${fields[1]:-}"
+        [[ -n "$root" && -n "$snap_path" ]] || continue
+        if [[ "$path" == "$root" || "$path" == "$root"/* ]]; then
+            # Snapshot must still exist. A "@" in the path means a
+            # zfs dataset (checked via zfs list — fails closed here,
+            # where zfs is not installed); anything else is a dir.
+            if [[ "$snap_path" == *"@"* ]]; then
+                command -v zfs >/dev/null 2>&1 && zfs list "$snap_path" >/dev/null 2>&1 || continue
+            else
+                [[ -e "$snap_path" ]] || continue
+            fi
+            return 0
+        fi
+    done < <(find ~/workspace/snapshots -maxdepth 1 -type f -mmin -1440 -name 'safe-free-*.meta.json' -print0 2>/dev/null)
+    echo "DENY: Run snapshot.sh first (no snapshot from the last 24h for this root)" >&2
+    return 1
+}
+
+# check_same_fs: df device comparison. Returns 0 if both paths are on
+# the same filesystem, DENY + return 1 otherwise. df -P gives one line
+# per filesystem; $1 is the device. A path df cannot resolve (e.g.
+# nonexistent) yields an empty device and DENYs — fail-closed.
+check_same_fs() {
+    local a="${1:?path required}"
+    local b="${2:?path required}"
+    local fs_a fs_b
+    fs_a=$(df -P "$a" 2>/dev/null | awk 'NR==2 {print $1}')
+    fs_b=$(df -P "$b" 2>/dev/null | awk 'NR==2 {print $1}')
+    if [[ -z "$fs_a" || -z "$fs_b" || "$fs_a" != "$fs_b" ]]; then
+        echo "DENY: $a ($fs_a) and $b ($fs_b) are on different filesystems — mv would not be atomic" >&2
+        return 1
+    fi
+    return 0
+}
+
+# ledger_append_quarantine: append a Spec D QUARANTINE entry to
+# DELETE_LEDGER.jsonl via append_ledger.py (task 087 wiring — the
+# tool is the single ledger writer now; the inline python that lived
+# here from task 046 is gone). Same contract as before: any failure
+# exits nonzero — the caller rolls the mv back — and the tool prints
+# "ledger seq N" on success. actor_cmd in the entry is the tool
+# invocation itself (more informative than the old fixed label), and
+# actor_pid/ppid are the tool process and the wrapper — true
+# provenance for the process that wrote the entry.
+ledger_append_quarantine() {
+    local path="${1:?path required}"
+    local hash_before="${2:?hash required}"
+    local hash_after="${3:?hash required}"
+    local q_id="${4:?quarantine id required}"
+    local reason="${5:-quarantine via safe-free}"
+    local window_id="${6:-}"
+    local spare_sha="${7:?spare list sha required}"
+    python3 "${REPO_ROOT}/safe-free/ledger/append_ledger.py" "$LEDGER_FILE" QUARANTINE "$path" \
+        --reason "$reason" --quarantine-id "$q_id" \
+        --hash-before "$hash_before" --hash-after "$hash_after" \
+        --window-id "$window_id" --spare-list-sha "$spare_sha"
+}
+
+# ledger_append_hard_delete: append a Spec D HARD_DELETE entry to
+# DELETE_LEDGER.jsonl via append_ledger.py (task 087 wiring — the
+# tool is the single ledger writer now; the inline python that lived
+# here from task 050 is gone). Same contract as before: hash_after
+# is "" (the deleted path has no after-state — the tool defaults it);
+# "approver" is passed through as the task-050 extra field (the
+# tool includes it and the hash covers it). Any failure exits
+# nonzero — the caller CANNOT roll the delete back (the bytes are
+# gone), so it HALTs with the gap named loud.
+ledger_append_hard_delete() {
+    local path="${1:?path required}"
+    local hash_before="${2:?hash required}"
+    local q_id="${3:?quarantine id required}"
+    local reason="${4:-hard-delete via safe-free}"
+    local window_id="${5:-}"
+    local approver="${6:-unknown}"
+    local spare_sha="${7:?spare list sha required}"
+    python3 "${REPO_ROOT}/safe-free/ledger/append_ledger.py" "$LEDGER_FILE" HARD_DELETE "$path" \
+        --reason "$reason" --quarantine-id "$q_id" \
+        --hash-before "$hash_before" \
+        --window-id "$window_id" --approver "$approver" \
+        --spare-list-sha "$spare_sha"
+}
+
+# do_quarantine: mv <path> to
+# ~/workspace/quarantine/<YYYYMMDD_HHMMSS>_<name>_<short-sha>/, then
+# verify mv succeeded + source gone + dest exists + hash matches,
+# then append the QUARANTINE ledger entry (task 046). Any check
+# failure HALTs (message + exit 1); a ledger failure rolls the mv
+# back — no quarantine without ledger.
+do_quarantine() {
+    local src="${1:?path required}"
+    local reason="${2:-quarantine via safe-free}"
+    local window_id="${3:-}"
+    if [[ ! -e "$src" ]]; then
+        echo "HALT: Source does not exist: $src" >&2
+        exit 1
+    fi
+    if ! snapshot_check "$src"; then
+        exit 1
+    fi
+    mkdir -p "$QUARANTINE_DIR"
+    # Task 045: the mv must be atomic, so source and quarantine must
+    # share a filesystem — and so must shared-target and quarantine
+    # (the config check the task names). Both are live gates; a /tmp
+    # source DENYs here instead of dying mid-copy (proven in 044).
+    # mkdir runs BEFORE the checks: df cannot resolve a path that does
+    # not exist yet, and an empty device would DENY every quarantine.
+    if ! check_same_fs "$src" "$QUARANTINE_DIR"; then
+        exit 1
+    fi
+    if ! check_same_fs "$SHARED_TARGET" "$QUARANTINE_DIR"; then
+        exit 1
+    fi
+    local src_hash timestamp name short_sha q_dir
+    src_hash="$(tree_hash "$src")"
+    timestamp="$(date +%Y%m%d_%H%M%S)"
+    name="$(basename "$src")"
+    short_sha="${src_hash:0:8}"
+    q_dir="${QUARANTINE_DIR}/${timestamp}_${name}_${short_sha}"
+    if ! mv "$src" "$q_dir"; then
+        echo "HALT: mv failed for $src" >&2
+        exit 1
+    fi
+    if [[ -e "$src" ]]; then
+        echo "HALT: Source still exists after mv: $src" >&2
+        exit 1
+    fi
+    if [[ ! -e "$q_dir" ]]; then
+        echo "HALT: Destination missing after mv: $q_dir" >&2
+        exit 1
+    fi
+    local dest_hash
+    dest_hash="$(tree_hash "$q_dir")"
+    if [[ "$dest_hash" != "$src_hash" ]]; then
+        echo "HALT: Hash mismatch after mv: $src -> $q_dir" >&2
+        exit 1
+    fi
+    local spare_sha
+    spare_sha="$(sha256sum "$LIST_JSON" | cut -d' ' -f1)"
+    if ! ledger_append_quarantine "$src" "$src_hash" "$dest_hash" "${timestamp}_${name}_${short_sha}" "$reason" "$window_id" "$spare_sha"; then
+        echo "HALT: Ledger append failed for $src — rolling the quarantine back" >&2
+        if mv "$q_dir" "$src"; then
+            echo "HALT: Quarantine rolled back; $src restored" >&2
+        else
+            echo "HALT: ROLLBACK FAILED — $src is in $q_dir with NO ledger entry. Manual intervention required." >&2
+        fi
+        exit 1
+    fi
+    echo "SUCCESS: $src moved to $q_dir (quarantine_id: ${timestamp}_${name}_${short_sha})"
+}
+
+# ledger_original_path: print the original path for a quarantine id
+# from the ledger's QUARANTINE entry. Exit 1 + no output if the
+# ledger file is missing or has no entry for the id.
+ledger_original_path() {
+    local q_id="${1:?quarantine id required}"
+    python3 - "$LEDGER_FILE" "$q_id" <<'PYEOF'
+import json, sys
+ledger, qid = sys.argv[1], sys.argv[2]
+try:
+    with open(ledger) as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            e = json.loads(line)
+            if e.get("action") == "QUARANTINE" and e.get("quarantine_id") == qid:
+                print(e.get("path", ""))
+                sys.exit(0)
+except FileNotFoundError:
+    pass
+sys.exit(1)
+PYEOF
+}
+
+# check_ttl: TTL gate for --hard-delete --from-quarantine <id>.
+# TTL is measured from the quarantine timestamp embedded in the id
+# (<YYYYMMDD_HHMMSS>_<name>_<short-sha>, local time). The cost class
+# comes from the spare list via the ledger entry's original path:
+# NEVER -> DENY always; HIGH -> 30 days; anything else (including
+# unlisted paths) -> 7 days. No ledger entry for the id -> DENY
+# (fail-closed: every real quarantine has a ledger entry; a missing
+# one means the record is broken). The caller verifies the spare list
+# first — an unverified list would make every class read UNKNOWN and
+# fail the TTL open to 7 days. Return 0 = TTL met, 1 = DENY.
+check_ttl() {
+    local q_id="${1:?quarantine id required}"
+    if [[ ! "$q_id" =~ ^[0-9]{8}_[0-9]{6}_[^/]+_[0-9a-f]{8}$ ]]; then
+        echo "DENY: Invalid quarantine id format: $q_id" >&2
+        return 1
+    fi
+    local q_dir="${QUARANTINE_DIR}/${q_id}"
+    if [[ ! -d "$q_dir" ]]; then
+        echo "DENY: No such quarantine id: $q_id" >&2
+        return 1
+    fi
+    local orig_path
+    orig_path="$(ledger_original_path "$q_id")" || { echo "DENY: No ledger entry for quarantine id $q_id" >&2; return 1; }
+    if [[ -z "$orig_path" ]]; then
+        echo "DENY: No ledger entry for quarantine id $q_id" >&2
+        return 1
+    fi
+    local cls
+    cls=$(python3 - "$LIST_JSON" "$orig_path" <<'PYEOF'
+import json, sys
+lst, target = sys.argv[1], sys.argv[2]
+try:
+    data = json.load(open(lst))
+except Exception:
+    print("UNKNOWN"); sys.exit(0)
+for e in data.get("entries", []):
+    if e.get("path") == target:
+        print(e.get("rebuild_cost_class", "UNKNOWN")); break
+else:
+    print("UNKNOWN")
+PYEOF
+)
+    if [[ "$cls" == "NEVER" ]]; then
+        echo "DENY: Rebuild cost class NEVER for $orig_path — TTL never met" >&2
+        return 1
+    fi
+    local ttl_days=7
+    if [[ "$cls" == "HIGH" ]]; then
+        ttl_days=30
+    fi
+    local ts="${q_id:0:8}_${q_id:9:6}"
+    local q_epoch now_epoch age_days
+    q_epoch=$(date -d "${ts:0:4}-${ts:4:2}-${ts:6:2} ${ts:9:2}:${ts:11:2}:${ts:13:2}" +%s 2>/dev/null) || { echo "DENY: Cannot parse quarantine timestamp in $q_id" >&2; return 1; }
+    now_epoch=$(date +%s)
+    age_days=$(( (now_epoch - q_epoch) / 86400 ))
+    if [[ "$age_days" -lt "$ttl_days" ]]; then
+        echo "DENY: TTL not met for $q_id (class $cls, age ${age_days}d, required ${ttl_days}d)" >&2
+        return 1
+    fi
+    echo "TTL met for $q_id (class $cls, age ${age_days}d, required ${ttl_days}d)"
+    return 0
+}
+
+# recheck_spare: phase-2 spare re-check. The quarantine item's
+# original path must not overlap any spare entry NOW — it may have
+# been spare-listed after quarantine. Any overlap DENYs, including
+# QUARANTINE_ONLY entries: a listed path is protected until it is
+# removed from the list via the SPARE_LIST_REMOVE procedure. Prints
+# the verdict (the re-check log); return 0 = clear, 1 = DENY.
+recheck_spare() {
+    local orig_path="${1:?path required}"
+    local matched
+    matched="$(spare_check "$orig_path" 2>/dev/null)" || true
+    if [[ -n "$matched" ]]; then
+        echo "DENY: Re-check failed — original path $orig_path now overlaps spare entry ${matched#*|}" >&2
+        return 1
+    fi
+    echo "Re-check: spare list OK (no overlap for $orig_path)"
+    return 0
+}
+
+# recheck_no_bench_refs: phase-2 bench-job re-check. No running
+# process may reference the quarantine dir: cwd inside it, cmdline
+# mentioning it, or an open file descriptor under it. /proc scan, no
+# external tools (lsof/fuser are not relied on). The wrapper's own
+# cmdline carries only the bare id, never the full path, so it cannot
+# self-match. Prints the verdict; return 0 = clear, 1 = DENY.
+recheck_no_bench_refs() {
+    local q_dir="${1:?quarantine dir required}"
+    local p pid cwd target fd
+    for p in /proc/[0-9]*; do
+        pid="${p#/proc/}"
+        cwd=$(readlink "$p/cwd" 2>/dev/null) || continue
+        if [[ "$cwd" == "$q_dir" || "$cwd" == "$q_dir/"* ]]; then
+            echo "DENY: Re-check failed — process $pid has cwd inside $q_dir" >&2
+            return 1
+        fi
+        if tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -qF -- "$q_dir"; then
+            echo "DENY: Re-check failed — process $pid cmdline references $q_dir" >&2
+            return 1
+        fi
+        for fd in "$p"/fd/*; do
+            target=$(readlink "$fd" 2>/dev/null) || continue
+            if [[ "$target" == "$q_dir" || "$target" == "$q_dir/"* ]]; then
+                echo "DENY: Re-check failed — process $pid has open file under $q_dir ($target)" >&2
+                return 1
+            fi
+        done
+    done
+    echo "Re-check: no bench job references $q_dir"
+    return 0
+}
+
+# do_hard_delete: the ONLY rm in the codebase (Spec B Step 6, phase 2
+# only). Runs ONLY after the TTL gate (047) + both re-checks (048)
+# have passed — the caller enforces that order; this function re-verifies
+# the path itself and HALTs on any guard failure. Guards, in order:
+# non-empty, not `/`, directly under QUARANTINE_DIR, exists, is a real
+# directory (not a symlink). hash_before is captured BEFORE the rm.
+# The delete is the single guarded invocation below: `--` ends option
+# parsing, quotes block word-splitting/globbing. (The literal command
+# string appears exactly once in this file, at the invocation — never
+# in comments.) After the rm, the path must be gone or it HALTs, then
+# the HARD_DELETE ledger entry is appended (task 050). A ledger
+# failure after a successful rm CANNOT roll back — the bytes are
+# gone — so it HALTs with the gap named loud (GAP_DECLARED machinery
+# is task 082+).
+do_hard_delete() {
+    local QUARANTINE_PATH="${1:?quarantine path required}"
+    local q_id="${2:?quarantine id required}"
+    local reason="${3:-hard-delete via safe-free}"
+    local window_id="${4:-}"
+    local approver="${5:-unknown}"
+    if ! test -n "$QUARANTINE_PATH"; then
+        echo "HALT: QUARANTINE_PATH is empty — refusing to delete" >&2
+        exit 1
+    fi
+    if ! test "$QUARANTINE_PATH" != "/"; then
+        echo "HALT: QUARANTINE_PATH is / — refusing to delete" >&2
+        exit 1
+    fi
+    if [[ "$QUARANTINE_PATH" != "${QUARANTINE_DIR}/"* ]]; then
+        echo "HALT: QUARANTINE_PATH is not under $QUARANTINE_DIR: $QUARANTINE_PATH" >&2
+        exit 1
+    fi
+    if [[ "$(dirname "$QUARANTINE_PATH")" != "$QUARANTINE_DIR" ]]; then
+        echo "HALT: QUARANTINE_PATH is not directly under $QUARANTINE_DIR: $QUARANTINE_PATH" >&2
+        exit 1
+    fi
+    if [[ ! -e "$QUARANTINE_PATH" ]]; then
+        echo "HALT: QUARANTINE_PATH does not exist: $QUARANTINE_PATH" >&2
+        exit 1
+    fi
+    if [[ -L "$QUARANTINE_PATH" ]]; then
+        echo "HALT: QUARANTINE_PATH is a symlink — refusing to delete: $QUARANTINE_PATH" >&2
+        exit 1
+    fi
+    if [[ ! -d "$QUARANTINE_PATH" ]]; then
+        echo "HALT: QUARANTINE_PATH is not a directory: $QUARANTINE_PATH" >&2
+        exit 1
+    fi
+    local hash_before
+    hash_before="$(tree_hash "$QUARANTINE_PATH")"
+    rm -rf -- "$QUARANTINE_PATH"
+    if [[ -e "$QUARANTINE_PATH" ]]; then
+        echo "HALT: Path still exists after rm: $QUARANTINE_PATH" >&2
+        exit 1
+    fi
+    echo "HARD_DELETE $(date -u +%Y-%m-%dT%H:%M:%SZ) path=$QUARANTINE_PATH"
+    local spare_sha
+    spare_sha="$(sha256sum "$LIST_JSON" | cut -d' ' -f1)"
+    if ! ledger_append_hard_delete "$QUARANTINE_PATH" "$hash_before" "$q_id" "$reason" "$window_id" "$approver" "$spare_sha"; then
+        echo "HALT: HARD_DELETE ledger append FAILED after delete — $QUARANTINE_PATH is GONE with NO ledger entry. GAP: declare GAP_DECLARED (task 082+) and investigate. Manual intervention required." >&2
+        exit 1
+    fi
+}
+
+if [[ $# -eq 0 ]]; then
+    show_help
+    exit 0
+fi
+
+COMMAND="$1"
+shift
+
+case "$COMMAND" in
+    --help)
+        show_help
+        ;;
+    --verify-spare-list)
+        # No delete in this path. Exit 0 on ALLOW, 1 on DENY.
+        verify_spare
+        exit $?
+        ;;
+    --dry-run)
+        if [[ "${1:-}" == "--list" ]]; then
+            shift
+            if ! do_dry_run_list "$@"; then
+                exit 1
+            fi
+            exit 0
+        else
+            echo "Error: --dry-run must be followed by --list <paths>"
+            exit 1
+        fi
+        ;;
+    --quarantine)
+        # Spec B order: verify spare list, canonicalize, root check,
+        # spare-overlap check (Step 2), rebuild-cost gate (Step 3),
+        # dry-run + --confirm (Step 4), snapshot check + same-fs check
+        # + mv + ledger entry (tasks 044-046).
+        # Parse --manual-approval <ticket> (for HIGH cost entries),
+        # --confirm (required to proceed past the dry-run),
+        # --reason <text> and --window-id <id> (ledger fields).
+        MANUAL_TICKET=""
+        CONFIRM=""
+        Q_REASON="quarantine via safe-free"
+        Q_WINDOW=""
+        Q_PATH=""
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --manual-approval)
+                    MANUAL_TICKET="${2:?ticket required}"
+                    shift 2
+                    ;;
+                --confirm)
+                    CONFIRM="1"
+                    shift
+                    ;;
+                --reason)
+                    Q_REASON="${2:?reason required}"
+                    shift 2
+                    ;;
+                --window-id)
+                    Q_WINDOW="${2:?window id required}"
+                    shift 2
+                    ;;
+                *)
+                    Q_PATH="$1"
+                    shift
+                    ;;
+            esac
+        done
+        # Task 052: the HN empty-var bug. An unset/empty path var must
+        # DENY explicitly — never expand to `/` or `/*`, never proceed.
+        # (Before this fix the `${Q_PATH:?}` below aborted with the
+        # cryptic bash error "Q_PATH: path required" — safe, but not a
+        # DENY verdict. The wrapper must SAY deny.)
+        if [[ -z "${Q_PATH:-}" ]]; then
+            echo "DENY: Empty path — refusing to quarantine (unset/empty var)" >&2
+            exit 1
+        fi
+        if ! verify_spare > /dev/null 2>&1; then
+            echo "DENY: Spare list verification failed."
+            exit 1
+        fi
+        TARGET_PATH="$(canonicalize_path "${Q_PATH:?path required}")" || exit 1
+        if [[ "$TARGET_PATH" == "$SHARED_TARGET" ]]; then
+            echo "DENY: Cannot quarantine the shared-target root" >&2
+            exit 1
+        fi
+        MATCHED=""
+        MATCHED="$(spare_check "$TARGET_PATH" 2>/dev/null)" || true
+        if [[ -n "$MATCHED" ]]; then
+            MATCHED_PROTECTION="${MATCHED%%|*}"
+            MATCHED_ENTRY="${MATCHED#*|}"
+            if [[ "$MATCHED_PROTECTION" == "NEVER_FREE" ]]; then
+                echo "DENY: Path overlaps spare entry $MATCHED_ENTRY" >&2
+                if [[ -f "${REPO_ROOT}/safe-free/ledger/append_ledger.py" ]]; then
+                    python3 "${REPO_ROOT}/safe-free/ledger/append_ledger.py" "$LEDGER_FILE" SPARE_DENY "$TARGET_PATH" --reason "Overlaps spare entry $MATCHED_ENTRY" || true
+                fi
+                exit 1
+            fi
+            # QUARANTINE_ONLY: cost gate decides.
+            if ! cost_gate "$MATCHED_ENTRY" "$MANUAL_TICKET"; then
+                exit 1
+            fi
+        fi
+        # Step 4: dry-run always first, then --confirm required.
+        # Without --confirm, DENY after printing the dry-run table.
+        # The table's verdict is ignored here (|| true): this case's
+        # own gates already DENY'd NEVER_FREE paths and cost-gated
+        # QUARANTINE_ONLY ones — a QUARANTINE_ONLY path legitimately
+        # reaches the table, and its overlap verdict must not kill it.
+        do_dry_run_list "$TARGET_PATH" || true
+        if [[ -z "$CONFIRM" ]]; then
+            echo "DENY: --confirm required for quarantine. Dry-run shown above; re-run with --confirm." >&2
+            exit 1
+        fi
+        do_quarantine "$TARGET_PATH" "$Q_REASON" "$Q_WINDOW"
+        ;;
+    --hard-delete)
+        # Task 047: --hard-delete --from-quarantine <id>, phase 2 only.
+        # TTL gate (047) + spare re-check and bench re-check (048) +
+        # guarded rm (049) + HARD_DELETE ledger entry (050) are live.
+        # Optional ledger flags (same pattern as --quarantine):
+        # --reason <text>, --window-id <id>, --approver <name>.
+        if [[ "${1:-}" != "--from-quarantine" ]]; then
+            echo "Error: --hard-delete requires --from-quarantine <id>" >&2
+            exit 1
+        fi
+        HD_ID="${2:?quarantine id required}"
+        shift 2
+        HD_REASON="hard-delete via safe-free"
+        HD_WINDOW=""
+        HD_APPROVER="${USER:-unknown}"
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --reason)
+                    HD_REASON="${2:?reason required}"
+                    shift 2
+                    ;;
+                --window-id)
+                    HD_WINDOW="${2:?window id required}"
+                    shift 2
+                    ;;
+                --approver)
+                    HD_APPROVER="${2:?approver required}"
+                    shift 2
+                    ;;
+                *)
+                    echo "Error: Unknown --hard-delete flag $1" >&2
+                    exit 1
+                    ;;
+            esac
+        done
+        if ! verify_spare > /dev/null 2>&1; then
+            echo "DENY: Spare list verification failed." >&2
+            exit 1
+        fi
+        if ! check_ttl "$HD_ID"; then
+            exit 1
+        fi
+        HD_ORIG="$(ledger_original_path "$HD_ID")" || { echo "DENY: No ledger entry for quarantine id $HD_ID" >&2; exit 1; }
+        # Task 100: a hard delete also needs a <24h snapshot covering
+        # the original path — same gate as quarantine.
+        if ! snapshot_check "$HD_ORIG"; then
+            exit 1
+        fi
+        if ! recheck_spare "$HD_ORIG"; then
+            exit 1
+        fi
+        if ! recheck_no_bench_refs "${QUARANTINE_DIR}/${HD_ID}"; then
+            exit 1
+        fi
+        do_hard_delete "${QUARANTINE_DIR}/${HD_ID}" "$HD_ID" "$HD_REASON" "$HD_WINDOW" "$HD_APPROVER"
+        echo "SUCCESS: Quarantine item $HD_ID hard-deleted."
+        ;;
+    *)
+        echo "Error: Unknown command $COMMAND"
+        show_help
+        exit 1
+        ;;
+esac

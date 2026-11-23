@@ -1,0 +1,44 @@
+[
+  {
+    "path": "remediator-build",
+    "rebuild_cost_min": 9999,
+    "rebuild_class": "NEVER",
+    "rebuild_cmd": "CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=~/workspace/organelle/factory/shared-target/remediator-build cargo test"
+  },
+  {
+    "path": "mongo-atlas",
+    "rebuild_cost_min": 31,
+    "rebuild_class": "HIGH",
+    "rebuild_cmd": "UNKNOWN_NEEDS_USER"
+  },
+  {
+    "path": "oq1-composed-regression",
+    "rebuild_cost_min": 9999,
+    "rebuild_class": "NEVER",
+    "rebuild_cmd": "CARGO_TARGET_DIR=~/workspace/organelle/factory/shared-target/oq1-composed-regression cargo test"
+  },
+  {
+    "path": "fed-tools",
+    "rebuild_cost_min": 9999,
+    "rebuild_class": "NEVER",
+    "rebuild_cmd": "NEVER"
+  },
+  {
+    "path": "losttech-w2-j1-bench",
+    "rebuild_cost_min": 9999,
+    "rebuild_class": "NEVER",
+    "rebuild_cmd": "NEVER"
+  },
+  {
+    "path": "losttech-w4-j2",
+    "rebuild_cost_min": 9999,
+    "rebuild_class": "NEVER",
+    "rebuild_cmd": "NEVER"
+  },
+  {
+    "path": "losttech-w6-bench",
+    "rebuild_cost_min": 9999,
+    "rebuild_class": "NEVER",
+    "rebuild_cmd": "NEVER"
+  }
+]

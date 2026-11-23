@@ -1,0 +1,2 @@
+{"seq": 0, "prev_hash": "0", "action": "SPARE_LIST_UPGRADE_V2", "path": "/home/hatch/workspace/organelle/factory/shared-target/SPARE_LIST.json", "timestamp": "2024-01-01T00:00:00Z", "entry_hash": "initial_hash"}
+{"seq": 1, "prev_hash": "initial_hash", "action": "GAP_DECLARED", "path": "mongo-atlas", "timestamp": "2024-05-20T10:00:00Z", "reason": "Loss of mongo-atlas build artifacts", "entry_hash": "gap_mongo_hash"}

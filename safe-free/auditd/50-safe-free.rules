@@ -1,0 +1,30 @@
+# 50-safe-free.rules — auditd watches for the safe-free programme (Spec C).
+# Install: auditctl -R /etc/audit/rules.d/50-safe-free.rules (or copy
+# to /etc/audit/rules.d/ and restart auditd).
+#
+# STATUS 2026-11-20: auditd is NOT installed on this VM (auditctl
+# missing; tasks 075/076/092 recorded BLOCKED). These rules are
+# written and ready; they have NOT been loaded anywhere yet.
+
+# The spare list itself — any write/attr change to the signed list.
+-w /home/hatch/workspace/organelle/factory/shared-target/SPARE_LIST.json -p wa -k safe-free-spare-list
+
+# The delete ledger — any write/attr change to the hash-chained log.
+-w /home/hatch/workspace/organelle/factory/shared-target/DELETE_LEDGER.jsonl -p wa -k safe-free-ledger
+
+# The quarantine area — anything moved in or deleted from quarantine.
+-w /home/hatch/workspace/quarantine/ -p wa -k safe-free-quarantine
+
+# All delete/rename syscalls, everywhere (the bypass detector).
+-a always,exit -F arch=b64 -S unlink -S unlinkat -S rename -S renameat -S truncate -k safe-free-delete-attempt
+
+# The protected builds — watched at the shared-target ROOT, not per
+# path. All 7 spare entries live under this root (remediator-build,
+# mongo-atlas, oq1-composed-regression, fed-tools, losttech-w2-j1-bench,
+# losttech-w4-j2, losttech-w6-bench). Per-path -w rules would fail
+# auditctl load for the 2 entries currently absent from disk
+# (mongo-atlas, oq1-composed-regression); the root watch covers
+# them the moment they are rebuilt, and covers every present entry now.
+# Key is `protected_build` — it must match the cheatsheet's
+# `ausearch -k protected_build` (task 074).
+-w /home/hatch/workspace/organelle/factory/shared-target/ -p wa -k protected_build

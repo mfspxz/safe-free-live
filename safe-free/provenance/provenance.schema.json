@@ -1,0 +1,49 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Build Provenance Schema",
+  "type": "object",
+  "properties": {
+    "output_path": {
+      "type": "string",
+      "description": "Path to the recorded build artifact"
+    },
+    "source_commit": {
+      "type": "string",
+      "description": "The git commit hash of the source code"
+    },
+    "toolchain": {
+      "type": "string",
+      "description": "The compiler/toolchain version used"
+    },
+    "inputs_hash": {
+      "type": "string",
+      "description": "Hash of all input files"
+    },
+    "output_hash": {
+      "type": "string",
+      "description": "Hash of the resulting artifact"
+    },
+    "rebuild_cmd": {
+      "type": "string",
+      "description": "The exact command to reproduce the build"
+    },
+    "rebuilt_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Timestamp of the build"
+    },
+    "builder": {
+      "type": "string",
+      "description": "Identity of the entity/system that performed the build"
+    }
+  },
+  "required": [
+    "source_commit",
+    "toolchain",
+    "inputs_hash",
+    "output_hash",
+    "rebuild_cmd",
+    "rebuilt_at",
+    "builder"
+  ]
+}
